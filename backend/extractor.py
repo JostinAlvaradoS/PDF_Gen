@@ -19,6 +19,29 @@ NOISE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_STEP_RE = re.compile(r"^\s*(\d+[\.\)]\s|paso\s+\d|step\s+\d|etapa\s+\d)", re.I)
+
+
+def _auto_interactive(blocks: list[dict]) -> list[dict]:
+    """
+    Promote top-level headings to step blocks so the guide mode activates.
+    h1 → step (preferred); fallback to h2 if no h1 present.
+    """
+    result = list(blocks)
+
+    h1_count = sum(1 for b in result if b["type"] == "h1")
+    h2_count = sum(1 for b in result if b["type"] == "h2")
+    promote  = "h1" if h1_count >= 1 else ("h2" if h2_count >= 2 else None)
+    if promote:
+        for b in result:
+            if b["type"] == promote:
+                b["type"]        = "step"
+                b["title"]       = b.pop("content", "")
+                b["description"] = ""
+
+    return result
+
+
 def _is_noise(text: str) -> bool:
     t = text.strip()
     if not t or len(t) < 2:
@@ -210,7 +233,7 @@ def extract_pdf(pdf_bytes: bytes) -> list[dict]:
 
     # Sort by page
     blocks.sort(key=lambda b: b["page"])
-    return blocks
+    return _auto_interactive(blocks)
 
 
 # ── DOCX Extraction ───────────────────────────────────────────────────────────
@@ -323,4 +346,4 @@ def extract_docx(docx_bytes: bytes) -> list[dict]:
             except Exception:
                 pass
 
-    return blocks
+    return _auto_interactive(blocks)

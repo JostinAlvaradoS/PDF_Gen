@@ -203,8 +203,17 @@ function BlockView({ block, onEdit, onDelete, onMoveUp, onMoveDown, onSelect, on
 
   if (type === "button") return wrap(
     <div>
-      <a href={block.href || "#"} style={{ display: "inline-flex", alignItems: "center", gap: 6, background: C.primary, color: "#fff", padding: "10px 22px", borderRadius: 8, textDecoration: "none", fontWeight: 600, fontSize: 14 }}>
+      <a href={block.href || "#"} style={{
+        display: "inline-flex", alignItems: "center", gap: 6,
+        background: block.required ? C.accent : C.primary,
+        color: block.required ? "#000" : "#fff",
+        padding: "10px 22px", borderRadius: 8,
+        textDecoration: "none", fontWeight: 600, fontSize: 14,
+        border: block.required ? `2px solid ${C.accent}` : "2px solid transparent",
+        boxShadow: block.required ? `0 0 0 3px ${C.accent}33` : "none",
+      }}>
         {block.hrefType === "file" ? "📎" : "↗"} {block.label || "Botón"}
+        {block.required && <span style={{ fontSize: 10, background: "#000", color: "#fff", padding: "1px 6px", borderRadius: 10, marginLeft: 4 }}>REQUERIDO</span>}
         {block.attachName && <span style={{ fontSize: 11, opacity: .7 }}>({block.attachName})</span>}
       </a>
     </div>
@@ -235,6 +244,77 @@ function BlockView({ block, onEdit, onDelete, onMoveUp, onMoveDown, onSelect, on
   }
 
   if (type === "divider") return wrap(<hr style={{ border: "none", borderTop: `2px solid ${C.border}`, margin: "4px 0" }} />)
+
+  if (type === "flipcards") {
+    const cards = block.cards || []
+    return wrap(
+      <div style={{ background: "linear-gradient(135deg,#f0f4fb,#e8f0fb)", borderRadius: 12, padding: 14, border: `1px dashed ${C.border}` }}>
+        <div style={{ fontSize: 10, fontWeight: 700, textTransform: "uppercase", letterSpacing: ".7px", color: C.muted, marginBottom: 8 }}>✨ Flip Cards · {cards.length} tarjetas</div>
+        {block.title && <div style={{ fontSize: 13, fontWeight: 700, color: C.primary, marginBottom: 8 }}>{block.title}</div>}
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          {cards.slice(0, 4).map((c, i) => (
+            <div key={i} style={{ background: C.primary, color: "#fff", borderRadius: 8, padding: "7px 11px", fontSize: 11, fontWeight: 600, maxWidth: 140 }}>{c.front}</div>
+          ))}
+          {cards.length > 4 && <div style={{ background: C.border, borderRadius: 8, padding: "7px 11px", fontSize: 11, color: C.muted }}>+{cards.length - 4} más</div>}
+        </div>
+      </div>
+    )
+  }
+
+  if (type === "stepcards") {
+    const cards = block.cards || []
+    return wrap(
+      <div style={{ background: "#fff8e1", borderRadius: 12, padding: 14, border: `1px dashed ${C.accent}` }}>
+        <div style={{ fontSize: 10, fontWeight: 700, textTransform: "uppercase", letterSpacing: ".7px", color: C.accent, marginBottom: 8 }}>▶ Steps · {cards.length} pasos</div>
+        {cards.slice(0, 3).map((c, i) => (
+          <div key={i} style={{ display: "flex", gap: 8, alignItems: "flex-start", marginBottom: 4 }}>
+            <span style={{ background: C.accent, color: "#000", borderRadius: "50%", width: 18, height: 18, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 10, fontWeight: 800, flexShrink: 0 }}>{i + 1}</span>
+            <span style={{ fontSize: 12, color: C.text }}>{c.content?.slice(0, 60)}{c.content?.length > 60 ? "…" : ""}</span>
+          </div>
+        ))}
+        {cards.length > 3 && <div style={{ fontSize: 11, color: C.muted, paddingLeft: 26 }}>+{cards.length - 3} más…</div>}
+      </div>
+    )
+  }
+
+  if (type === "revealcards") {
+    const cards = block.cards || []
+    return wrap(
+      <div style={{ background: "#f3f8ff", borderRadius: 12, padding: 14, border: `1px dashed ${C.primary}` }}>
+        <div style={{ fontSize: 10, fontWeight: 700, textTransform: "uppercase", letterSpacing: ".7px", color: C.primary, marginBottom: 8 }}>👆 Reveal Cards · {cards.length} elementos</div>
+        {cards.slice(0, 3).map((c, i) => (
+          <div key={i} style={{ display: "flex", gap: 8, alignItems: "center", padding: "5px 8px", background: "#fff", borderRadius: 6, marginBottom: 4, fontSize: 12 }}>
+            <span style={{ width: 18, height: 18, background: C.primaryLight, color: C.primary, borderRadius: "50%", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 10, fontWeight: 800, flexShrink: 0 }}>{i + 1}</span>
+            {c.content?.slice(0, 55)}{c.content?.length > 55 ? "…" : ""}
+          </div>
+        ))}
+        {cards.length > 3 && <div style={{ fontSize: 11, color: C.muted, paddingLeft: 26 }}>+{cards.length - 3} más…</div>}
+      </div>
+    )
+  }
+
+  if (type === "step") {
+    const stepNum = block.stepNum || "?"
+    return wrap(
+      <div style={{
+        background: `linear-gradient(135deg, ${C.primary} 0%, #0f3266 100%)`,
+        borderRadius: 12, padding: "20px 24px", color: "#fff",
+        display: "flex", alignItems: "center", gap: 16,
+      }}>
+        <div style={{
+          width: 48, height: 48, borderRadius: "50%",
+          background: "rgba(255,255,255,.2)", border: "2px solid rgba(255,255,255,.5)",
+          display: "flex", alignItems: "center", justifyContent: "center",
+          fontSize: 20, fontWeight: 800, flexShrink: 0,
+        }}>{stepNum}</div>
+        <div>
+          <div style={{ fontWeight: 700, fontSize: 16, marginBottom: 2 }}>{block.title || "Nuevo paso"}</div>
+          {block.description && <div style={{ fontSize: 13, opacity: .75 }}>{block.description}</div>}
+        </div>
+        <div style={{ marginLeft: "auto", fontSize: 11, opacity: .6, background: "rgba(255,255,255,.15)", padding: "3px 10px", borderRadius: 20 }}>PASO</div>
+      </div>
+    )
+  }
 
   if (type === "callout") {
     const v = CALLOUT[block.variant || "info"]
@@ -372,7 +452,7 @@ function EditModal({ block, onSave, onClose }) {
         <Field>
           <Label>Tipo de bloque</Label>
           <select value={draft.type} onChange={e => update("type", e.target.value)} style={{ ...S.input, width: "auto" }}>
-            {["h1","h2","h3","text","bullet","table","annotation","button","divider","image","video","callout","quote","code"].map(t =>
+            {["h1","h2","h3","text","bullet","table","annotation","button","divider","image","video","callout","quote","code","step"].map(t =>
               <option key={t} value={t}>{t}</option>
             )}
           </select>
@@ -490,7 +570,7 @@ function EditModal({ block, onSave, onClose }) {
               />
             </Field>
             <Divider />
-            <Field mb={0}>
+            <Field>
               <Label>Adjuntar archivo descargable</Label>
               <UploadZone accept="*/*" onFile={handleAttachFile}>
                 <div style={{ fontSize: 26, marginBottom: 4 }}>📎</div>
@@ -500,6 +580,30 @@ function EditModal({ block, onSave, onClose }) {
               {draft.hrefType === "file" && draft.attachName && (
                 <p style={{ fontSize: 11, color: C.success }}>✅ Archivo adjunto: <strong>{draft.attachName}</strong></p>
               )}
+            </Field>
+            <Field>
+              <Label>Comportamiento en guía interactiva</Label>
+              <label style={{ display: "flex", alignItems: "center", gap: 10, cursor: "pointer", padding: "10px 14px", background: draft.required ? "#fff3e0" : C.bg, borderRadius: 8, border: `1px solid ${draft.required ? C.accent : C.border}`, transition: "all .15s" }}>
+                <input type="checkbox" checked={!!draft.required} onChange={e => update("required", e.target.checked)} style={{ width: 16, height: 16, accentColor: C.accent }} />
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: 13, color: draft.required ? C.accent : C.text }}>⚠️ Requerido para avanzar</div>
+                  <div style={{ fontSize: 11, color: C.muted }}>El usuario debe hacer clic antes de pasar al siguiente paso</div>
+                </div>
+              </label>
+            </Field>
+          </>
+        )}
+
+        {/* Step */}
+        {draft.type === "step" && (
+          <>
+            <Field>
+              <Label>Título del paso</Label>
+              <input value={draft.title || ""} onChange={e => update("title", e.target.value)} style={S.input} placeholder="Ej: Configuración inicial" autoFocus />
+            </Field>
+            <Field mb={0}>
+              <Label>Descripción (opcional)</Label>
+              <input value={draft.description || ""} onChange={e => update("description", e.target.value)} style={S.input} placeholder="Breve descripción de este paso" />
             </Field>
           </>
         )}
@@ -604,6 +708,7 @@ function makeDefault(type) {
   if (type === "callout") return { ...base, variant: "info", content: "" }
   if (type === "quote")   return { ...base, content: "", attribution: "" }
   if (type === "code")    return { ...base, content: "", language: "javascript" }
+  if (type === "step")    return { ...base, title: "Nuevo paso", description: "" }
   return { ...base, content: "" }
 }
 
@@ -637,6 +742,7 @@ function AddBlockPanel({ onAdd, onAddAndEdit }) {
         { type: "button",     icon: "⬜", label: "Botón" },
         { type: "annotation", icon: "💬", label: "Anotación" },
         { type: "divider",    icon: "—",  label: "Separador" },
+        { type: "step",       icon: "➡️", label: "Paso" },
       ],
     },
   ]
@@ -953,6 +1059,12 @@ export default function App() {
               <p style={{ fontSize: 11, color: C.muted, margin: 0 }}>
                 <strong style={{ color: C.primary }}>{blocks.length}</strong> bloques · Haz clic en un bloque para seleccionarlo y arrastra para reordenar
               </p>
+              {blocks.some(b => b.type === "step") && (
+                <div style={{ marginTop: 8, padding: "8px 12px", background: "#e8f5e9", borderRadius: 8, border: "1px solid #c8e6c9" }}>
+                  <div style={{ fontSize: 11, fontWeight: 700, color: "#2e7d32", marginBottom: 2 }}>✅ Modo Guía activo</div>
+                  <div style={{ fontSize: 11, color: "#4caf50" }}>{blocks.filter(b => b.type === "step").length} pasos · El ZIP se exportará como guía interactiva</div>
+                </div>
+              )}
             </div>
           </aside>
 
@@ -962,7 +1074,18 @@ export default function App() {
             background: C.white,
             boxShadow: "inset 0 0 0 1px rgba(0,0,0,.06)",
           }}>
-            {blocks.map((block) => (
+            {(() => {
+              // Calculate step numbers for display
+              let stepCounter = 0
+              const blocksWithStepNums = blocks.map(b => {
+                if (b.type === "step") {
+                  stepCounter++
+                  return { ...b, stepNum: stepCounter }
+                }
+                return b
+              })
+              return blocksWithStepNums
+            })().map((block) => (
               <div
                 key={block.id}
                 draggable

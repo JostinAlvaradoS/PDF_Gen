@@ -76,8 +76,12 @@ async def export_zip(req: ExportRequest):
                 assets[f"assets/{fname}"] = base64.b64decode(b64data)
                 video_map[b["id"]] = f"assets/{fname}"
 
-    # Build HTML
-    html = _build_html(blocks, image_map, video_map, title)
+    # Auto-detect guide mode (any `step` block triggers it)
+    is_guide = any(b.get("type") == "step" for b in blocks)
+    if is_guide:
+        html = _build_guide_html(blocks, image_map, video_map, title)
+    else:
+        html = _build_html(blocks, image_map, video_map, title)
 
     # Pack ZIP
     buf = io.BytesIO()
@@ -102,6 +106,770 @@ def _slug(text: str) -> str:
     text = text.encode("ascii", "ignore").decode()
     text = re.sub(r"[^\w\s-]", "", text).strip().lower()
     return re.sub(r"[\s_-]+", "-", text)[:60]
+
+
+# ── Guide block renderer (shared helper) ──────────────────────────────────────
+def _render_guide_block(b: dict, image_map: dict, video_map: dict) -> str:
+    def esc(s): return (s or "").replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+    btype   = b.get("type","text")
+    bid     = b.get("id","")
+    content = esc(b.get("content",""))
+
+    if btype in ("h1","h2","h3"):
+        sizes = {"h1":"1.5rem","h2":"1.15rem","h3":"1rem"}
+        return f'<{btype} class="g-{btype}">{content}</{btype}>'
+
+    if btype == "text":
+        return f'<p class="g-text">{content.replace(chr(10),"<br>")}</p>'
+
+    if btype == "bullet":
+        return f'<ul class="g-ul"><li>{content}</li></ul>'
+
+    if btype == "image":
+        src = image_map.get(bid, b.get("content",""))
+        alt = esc(b.get("filename","imagen"))
+        return (f'<figure class="g-image">'
+                f'<img src="{src}" alt="{alt}" loading="lazy">'
+                f'{"<figcaption>" + alt + "</figcaption>" if alt else ""}'
+                f'</figure>')
+
+    if btype == "video":
+        src      = video_map.get(bid) or b.get("src","")
+        caption  = esc(b.get("caption",""))
+        is_file  = b.get("srcType") == "file" or src.startswith("data:")
+        if is_file:
+            media = f'<video controls src="{src}" style="width:100%;height:100%"></video>'
+        else:
+            embed = src
+            yt = re.search(r"(?:youtube\.com/watch\?v=|youtu\.be/)([^&?/]+)", src)
+            if yt: embed = f"https://www.youtube.com/embed/{yt.group(1)}"
+            vm = re.search(r"vimeo\.com/(\d+)", src)
+            if vm: embed = f"https://player.vimeo.com/video/{vm.group(1)}"
+            media = (f'<iframe src="{embed}" frameborder="0" allowfullscreen '
+                     f'style="width:100%;height:100%"></iframe>')
+        cap = f"<figcaption>{caption}</figcaption>" if caption else ""
+        return (f'<figure class="g-video">'
+                f'<div class="g-video-wrap">{media}</div>{cap}</figure>')
+
+    if btype == "table":
+        headers = b.get("headers", [])
+        rows    = b.get("rows", [])
+
+        # 2-column → comparador (click to reveal second column)
+        if len(headers) == 2 and rows:
+            hd_a = esc(headers[0])
+            hd_b = esc(headers[1])
+            rows_html = ""
+            for row in rows:
+                if len(row) >= 2:
+                    rows_html += (
+                        f'<div class="comp-row" onclick="this.classList.toggle(\'revealed\')">'
+                        f'<div class="comp-a">{esc(row[0])}</div>'
+                        f'<div class="comp-b">'
+                        f'<span class="comp-veil">toca para revelar ↓</span>'
+                        f'<span class="comp-val">{esc(row[1])}</span>'
+                        f'</div></div>'
+                    )
+            return (
+                f'<div class="comparador">'
+                f'<div class="comp-label">👆 Toca cada fila para revelar</div>'
+                f'<div class="comp-hdr">'
+                f'<div class="comp-a"><b>{hd_a}</b></div>'
+                f'<div class="comp-b"><b>{hd_b}</b></div>'
+                f'</div>'
+                f'<div class="comp-body">{rows_html}</div>'
+                f'</div>'
+            )
+
+        # Multi-column → highlighted rows on click
+        thead = "".join(f"<th>{esc(h)}</th>" for h in headers)
+        tbody = "".join(
+            f'<tr class="g-tr" onclick="this.classList.toggle(\'g-tr-hl\')">'
+            + "".join(f"<td>{esc(c)}</td>" for c in row)
+            + "</tr>"
+            for row in rows
+        )
+        return (
+            f'<div class="g-table-wrap">'
+            f'<table><thead><tr>{thead}</tr></thead><tbody>{tbody}</tbody></table>'
+            f'</div>'
+        )
+
+    if btype == "annotation":
+        return f'<div class="g-annotation">{content}</div>'
+
+    if btype == "callout":
+        variant = b.get("variant","info")
+        icons   = {"info":"ℹ️","warning":"⚠️","success":"✅","danger":"🚫"}
+        return (f'<div class="g-callout g-callout-{variant}">'
+                f'<span class="g-callout-icon">{icons.get(variant,"ℹ️")}</span>'
+                f'<p>{content}</p></div>')
+
+    if btype == "quote":
+        attr   = esc(b.get("attribution",""))
+        footer = f'<footer class="g-quote-attr">— {attr}</footer>' if attr else ""
+        return (f'<blockquote class="g-quote">'
+                f'<span class="g-qmark">\u201c</span>'
+                f'<p>{content}</p>{footer}</blockquote>')
+
+    if btype == "code":
+        lang     = esc(b.get("language",""))
+        code_esc = b.get("content","").replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+        lang_lbl = f'<span class="g-code-lang">{lang}</span>' if lang else ""
+        return (f'<div class="g-code">'
+                f'<div class="g-code-hdr">'
+                f'<span class="g-dots"><span></span><span></span><span></span></span>'
+                f'{lang_lbl}<button onclick="copyCode(this)" class="g-copy-btn">📋</button>'
+                f'</div><pre><code>{code_esc}</code></pre></div>')
+
+    if btype == "button":
+        label     = esc(b.get("label","Botón"))
+        href      = b.get("href","#")
+        required  = b.get("required", False)
+        href_type = b.get("hrefType","url")
+        dl        = " download" if href_type == "file" else ""
+        icon      = "📎" if href_type == "file" else "↗"
+        req_attr  = f' data-reqid="{bid}" onclick="markDone(this)"' if required else ""
+        req_cls   = " g-btn-req" if required else ""
+        req_badge = '<span class="g-req-badge">Requerido</span>' if required else ""
+        return (f'<div class="g-btn-wrap">'
+                f'<a class="g-btn{req_cls}" id="reqbtn-{bid}" href="{href}"{dl}{req_attr}>'
+                f'{icon} {label}{req_badge}</a></div>')
+
+    if btype == "flipcards":
+        cards = b.get("cards", [])
+        title = esc(b.get("title","Tarjetas"))
+        card_html = "".join(
+            f'<div class="fc-card" tabindex="0">'
+            f'<div class="fc-inner">'
+            f'<div class="fc-front">{esc(c.get("front",""))}<span class="fc-hint">toca ↺</span></div>'
+            f'<div class="fc-back">{esc(c.get("back",""))}</div>'
+            f'</div></div>'
+            for c in cards
+        )
+        return (
+            f'<div class="fc-wrap">'
+            f'<div class="fc-label">✨ Tarjetas interactivas</div>'
+            f'<div class="fc-title">{title}</div>'
+            f'<div class="fc-grid">{card_html}</div>'
+            f'<div class="fc-counter">0 / {len(cards)} tarjetas vistas</div>'
+            f'</div>'
+        )
+
+    if btype == "stepcards":
+        cards = b.get("cards", [])
+        bid2  = b.get("id","x").replace("-","")[:8]
+        cards_html = "".join(
+            f'<div class="sc-card">'
+            f'<div class="sc-num">Paso {i+1} de {len(cards)}</div>'
+            f'<div class="sc-text">{esc(c.get("content",""))}</div>'
+            f'</div>'
+            for i, c in enumerate(cards)
+        )
+        dots_html = "".join('<span class="sc-dot"></span>' for _ in cards)
+        return (
+            f'<div class="sc-wrap">'
+            f'<div class="sc-label">▶ Pasos interactivos</div>'
+            f'<div class="sc-track">{cards_html}</div>'
+            f'<div class="sc-nav">'
+            f'<button class="sc-btn sc-btn-prev">← Anterior</button>'
+            f'<div class="sc-dots">{dots_html}</div>'
+            f'<button class="sc-btn sc-btn-next">Siguiente →</button>'
+            f'</div></div>'
+        )
+
+    if btype == "revealcards":
+        cards = b.get("cards", [])
+        items = "".join(
+            f'<div class="rc-item">'
+            f'<div class="rc-header"><span class="rc-icon">{i+1}</span>'
+            f'<span>{esc(c.get("content","")[:70])}{"…" if len(c.get("content",""))>70 else ""}</span>'
+            f'<span class="rc-chevron">▼</span></div>'
+            f'<div class="rc-body">{esc(c.get("content",""))}</div>'
+            f'</div>'
+            for i, c in enumerate(cards)
+        )
+        return (
+            f'<div class="rc-wrap">'
+            f'<div class="rc-label">👆 Lista interactiva</div>'
+            f'<div class="rc-grid">{items}</div>'
+            f'</div>'
+        )
+
+    if btype == "divider":
+        return '<hr class="g-divider">'
+
+    return ""
+
+
+# ── Checklist renderer ─────────────────────────────────────────────────────────
+def _render_checklist(bullet_blocks: list) -> str:
+    def esc(s): return (s or "").replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+    if not bullet_blocks:
+        return ""
+    uid   = (bullet_blocks[0].get("id") or "x").replace("-","")[:8]
+    n     = len(bullet_blocks)
+    items = ""
+    for b in bullet_blocks:
+        txt    = esc(b.get("content",""))
+        bid2   = (b.get("id") or "x").replace("-","")[:6]
+        items += (
+            f'<label class="cl-item" for="cl-{bid2}">'
+            f'<input type="checkbox" id="cl-{bid2}" class="cl-chk" onchange="clUpdate(this)">'
+            f'<span class="cl-box"></span>'
+            f'<span class="cl-text">{txt}</span>'
+            f'</label>'
+        )
+    return (
+        f'<div class="checklist" data-uid="{uid}">'
+        f'<div class="cl-head">'
+        f'<span class="cl-title">✅ Lista de repaso</span>'
+        f'<span class="cl-score" id="clsc-{uid}">0/{n}</span>'
+        f'</div>'
+        f'<div class="cl-barwrap"><div class="cl-bar" id="clbar-{uid}"></div></div>'
+        f'<div class="cl-items">{items}</div>'
+        f'</div>'
+    )
+
+
+# ── Guide HTML Generator ───────────────────────────────────────────────────────
+def _build_guide_html(blocks: list, image_map: dict, video_map: dict, title: str) -> str:
+    def esc(s): return (s or "").replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+
+    # ── Split blocks into phases at each `step` block ─────────────────────────
+    phases: list[dict] = []
+    current: dict = {"step": None, "blocks": []}
+    step_num = 0
+
+    for b in blocks:
+        if b.get("type") == "step":
+            if current["blocks"] or current["step"]:
+                phases.append(current)
+            step_num += 1
+            current = {"step": {**b, "stepNum": step_num}, "blocks": []}
+        else:
+            current["blocks"].append(b)
+    if current["blocks"] or current["step"]:
+        phases.append(current)
+
+    phases = [p for p in phases if p["step"] is not None or p["blocks"]]
+    total  = len(phases)
+    title_esc = esc(title)
+
+    COLORS = ["#1565C0","#43A047","#FB8C00","#9C27B0","#E91E63","#00ACC1","#F44336","#FF5722"]
+    ICONS  = ["📚","📝","🎯","💡","🔍","⚡","🌟","🏆","🎓","💼"]
+
+    # ── Sidebar module list ────────────────────────────────────────────────────
+    sidebar_items = ""
+    for i, p in enumerate(phases):
+        lbl   = esc(p["step"]["title"] if p["step"] else title_esc)
+        color = COLORS[i % len(COLORS)]
+        icon  = ICONS[i % len(ICONS)]
+        sidebar_items += (
+            f'<button class="sb-item" id="sb-{i}" onclick="goTo({i})">'
+            f'<span class="sb-num" style="background:{color}">{i+1}</span>'
+            f'<span class="sb-lbl">{lbl}</span>'
+            f'</button>'
+        )
+
+    # ── Mapa grid for portada ─────────────────────────────────────────────────
+    mapa = ""
+    for i, p in enumerate(phases):
+        icon  = ICONS[i % len(ICONS)]
+        lbl   = esc(p["step"]["title"] if p["step"] else title_esc)
+        color = COLORS[i % len(COLORS)]
+        short = (lbl[:26] + "…") if len(lbl) > 26 else lbl
+        mapa += (
+            f'<div class="mapa-modulo" onclick="startGuide({i})">'
+            f'<span class="icono">{icon}</span>'
+            f'<div class="num" style="color:{color}">M{i+1}</div>'
+            f'<div class="nom">{short}</div>'
+            f'</div>'
+        )
+
+    # ── Build each phase HTML ─────────────────────────────────────────────────
+    phases_html = ""
+    for i, p in enumerate(phases):
+        si   = p["step"]
+        cb   = p["blocks"]
+        col  = COLORS[i % len(COLORS)]
+        icon = ICONS[i % len(ICONS)]
+
+        req_ids  = [b["id"] for b in cb if b.get("type") == "button" and b.get("required")]
+        req_attr = f' data-requires=\'{json.dumps(req_ids)}\'' if req_ids else ""
+
+        num_lbl     = str(si["stepNum"]) if si else icon
+        phase_title = esc(si.get("title", "Módulo") if si else title)
+        phase_desc  = esc(si.get("description", "") if si else "")
+        sub_txt     = phase_desc if phase_desc else f"Módulo {i+1} de {total}"
+        sub_html    = f'<div class="modulo-sub">{sub_txt}</div>'
+
+        # Grid-aware rendering: wide blocks span both columns, rest fills naturally
+        FULL_TYPES = {"h1","h2","h3","table","video","divider","image","code","quote"}
+        grid_parts = []
+        for b in cb:
+            btype    = b.get("type", "text")
+            rendered = _render_guide_block(b, image_map, video_map)
+            if not rendered:
+                continue
+            if btype in FULL_TYPES or (btype == "text" and len(b.get("content","")) > 220):
+                cls = "g-full"
+            else:
+                cls = "g-half"
+            grid_parts.append(f'<div class="{cls}">{rendered}</div>')
+        body_html = f'<div class="phase-grid">{"".join(grid_parts)}</div>'
+
+        prev_btn = (
+            f'<button class="fase-nav-btn fase-prev" onclick="goTo({i-1})">← Anterior</button>'
+        ) if i > 0 else '<div></div>'
+
+        if i < total - 1:
+            next_btn = (
+                f'<button class="fase-nav-btn fase-next" id="next-{i}"{req_attr} '
+                f'onclick="goTo({i+1})">Siguiente →</button>'
+            )
+        else:
+            next_btn = (
+                f'<button class="fase-nav-btn fase-finish" onclick="showFinish()">'
+                f'🏆 ¡Completar!</button>'
+            )
+
+        hidden_attr = ' style="display:none"' if i > 0 else ""
+        phases_html += (
+            f'<div class="phase" id="phase-{i}"{hidden_attr}>'
+            f'<div class="modulo-card">'
+            f'<div class="modulo-header" style="background:linear-gradient(135deg,{col},{col}cc)">'
+            f'<div class="modulo-num-badge">{num_lbl}</div>'
+            f'<div class="modulo-titulo-wrap">'
+            f'<div class="modulo-titulo">{phase_title}</div>'
+            f'{sub_html}</div></div>'
+            f'<div class="modulo-body">{body_html}</div>'
+            f'</div>'
+            f'<div class="phase-nav">{prev_btn}{next_btn}</div>'
+            f'</div>'
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>{title_esc}</title>
+<link href="https://fonts.googleapis.com/css2?family=Fredoka+One&family=Nunito:wght@400;600;700;800&display=swap" rel="stylesheet">
+<style>
+:root{{
+  --azul:#1565C0;--azul-claro:#1E88E5;--azul-oscuro:#0D47A1;
+  --verde:#43A047;--verde-claro:#66BB6A;
+  --amarillo:#FFD600;--naranja:#FB8C00;
+  --gris:#F5F5F5;--gris2:#E8EAF6;--texto:#1A237E;
+  --sombra:0 4px 20px rgba(21,101,192,0.18);
+  --sb-w:240px;
+}}
+*{{box-sizing:border-box;margin:0;padding:0}}
+body{{font-family:'Nunito',sans-serif;background:#f0f4fb;color:var(--texto);overflow:hidden;height:100vh}}
+h1,h2,h3{{font-family:'Fredoka One',cursive}}
+
+/* PORTADA (full-screen overlay) */
+.portada{{position:fixed;inset:0;z-index:999;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:40px 20px;text-align:center;overflow:hidden}}
+.portada-bg{{position:absolute;inset:0;background:linear-gradient(160deg,#0D47A1 0%,#1565C0 40%,#1976D2 70%,#0288D1 100%)}}
+.estrellas{{position:absolute;inset:0;pointer-events:none}}
+.estrella{{position:absolute;background:#fff;border-radius:50%;opacity:0.6;animation:parpadeo 2s infinite}}
+@keyframes parpadeo{{0%,100%{{opacity:0.2}}50%{{opacity:1}}}}
+.portada-content{{position:relative;z-index:2;max-width:860px;width:100%}}
+.badge-guia{{display:inline-block;background:rgba(255,214,0,0.2);border:2px solid var(--amarillo);border-radius:30px;color:var(--amarillo);font-weight:800;font-size:0.82rem;padding:6px 20px;margin-bottom:18px;letter-spacing:1px}}
+.titulo-portada{{font-family:'Fredoka One',cursive;font-size:clamp(1.8rem,5vw,3rem);color:#fff;line-height:1.15;margin-bottom:12px;text-shadow:3px 3px 0 rgba(0,0,0,0.3)}}
+.subtitulo-portada{{color:rgba(255,255,255,0.85);font-size:0.95rem;margin-bottom:28px;font-weight:600;max-width:560px;margin-inline:auto}}
+.btn-empezar{{background:var(--amarillo);color:var(--azul-oscuro);border:none;border-radius:50px;padding:14px 40px;font-size:1.1rem;font-family:'Fredoka One',cursive;cursor:pointer;box-shadow:0 6px 24px rgba(255,214,0,0.4);transition:all 0.25s;display:inline-flex;align-items:center;gap:10px}}
+.btn-empezar:hover{{transform:translateY(-3px) scale(1.04)}}
+.mapa-section{{background:rgba(255,255,255,0.1);border:1.5px solid rgba(255,255,255,0.2);border-radius:20px;padding:18px;margin-top:26px}}
+.mapa-titulo{{color:var(--amarillo);font-family:'Fredoka One',cursive;font-size:1rem;margin-bottom:12px}}
+.mapa-grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(90px,1fr));gap:8px}}
+.mapa-modulo{{background:rgba(255,255,255,0.1);border:1.5px solid rgba(255,255,255,0.2);border-radius:12px;padding:10px 6px;cursor:pointer;transition:all 0.2s;text-align:center}}
+.mapa-modulo:hover{{background:rgba(255,214,0,0.25);border-color:var(--amarillo);transform:translateY(-2px)}}
+.mapa-modulo .icono{{font-size:1.5rem;display:block;margin-bottom:3px}}
+.mapa-modulo .num{{font-family:'Fredoka One',cursive;font-size:0.8rem;margin-bottom:2px}}
+.mapa-modulo .nom{{color:#fff;font-size:0.58rem;font-weight:700;line-height:1.2}}
+
+/* GUIDE LAYOUT */
+.guide-layout{{display:none;height:100vh;overflow:hidden}}
+.guide-layout.visible{{display:flex}}
+
+/* SIDEBAR */
+.guide-sidebar{{
+  width:var(--sb-w);flex-shrink:0;
+  background:var(--azul-oscuro);
+  display:flex;flex-direction:column;
+  overflow:hidden;
+}}
+.sb-header{{padding:18px 16px 14px;border-bottom:1px solid rgba(255,255,255,0.1)}}
+.sb-logo{{font-family:'Fredoka One',cursive;color:var(--amarillo);font-size:1rem;line-height:1.3;display:block}}
+.sb-subtitle{{color:rgba(255,255,255,0.5);font-size:0.68rem;font-weight:700;margin-top:2px}}
+.sb-modules{{flex:1;overflow-y:auto;padding:10px 8px;scrollbar-width:thin;scrollbar-color:rgba(255,255,255,0.2) transparent}}
+.sb-modules::-webkit-scrollbar{{width:4px}}
+.sb-modules::-webkit-scrollbar-thumb{{background:rgba(255,255,255,0.2);border-radius:2px}}
+.sb-item{{
+  display:flex;align-items:center;gap:10px;
+  width:100%;border:none;background:transparent;
+  color:rgba(255,255,255,0.65);padding:8px 8px;border-radius:10px;
+  cursor:pointer;text-align:left;transition:all 0.2s;margin-bottom:2px;
+  font-family:'Nunito',sans-serif;font-size:0.78rem;font-weight:700;
+}}
+.sb-item:hover{{background:rgba(255,255,255,0.1);color:#fff}}
+.sb-item.active{{background:rgba(255,255,255,0.15);color:#fff}}
+.sb-item.done .sb-num{{background:var(--verde)!important}}
+.sb-num{{
+  width:26px;height:26px;border-radius:50%;
+  display:flex;align-items:center;justify-content:center;
+  font-family:'Fredoka One',cursive;font-size:0.8rem;color:#fff;
+  flex-shrink:0;transition:background 0.3s;
+}}
+.sb-lbl{{flex:1;line-height:1.3;white-space:normal}}
+.sb-footer{{padding:14px 16px;border-top:1px solid rgba(255,255,255,0.1)}}
+.sb-xp-label{{color:rgba(255,255,255,0.5);font-size:0.68rem;font-weight:800;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:6px;display:flex;justify-content:space-between}}
+.sb-xp-wrap{{height:8px;background:rgba(255,255,255,0.15);border-radius:4px;overflow:hidden}}
+.sb-xp-bar{{height:100%;background:linear-gradient(90deg,var(--amarillo),var(--naranja));border-radius:4px;width:0%;transition:width 0.5s ease}}
+
+/* MAIN CONTENT AREA */
+.guide-main{{flex:1;overflow-y:auto;display:flex;flex-direction:column}}
+
+/* PHASE */
+@keyframes fadeSlide{{from{{opacity:0;transform:translateY(12px)}}to{{opacity:1;transform:translateY(0)}}}}
+.phase{{min-height:100%;display:flex;flex-direction:column;animation:fadeSlide 0.35s ease}}
+.modulo-header{{
+  padding:22px 32px;display:flex;align-items:center;gap:18px;
+  flex-shrink:0;
+}}
+.modulo-num-badge{{
+  min-width:56px;height:56px;border-radius:50%;
+  background:rgba(255,255,255,0.25);border:2.5px solid rgba(255,255,255,0.45);
+  color:#fff;font-family:'Fredoka One',cursive;font-size:1.4rem;
+  display:flex;align-items:center;justify-content:center;flex-shrink:0;
+}}
+.modulo-titulo{{font-family:'Fredoka One',cursive;font-size:1.6rem;color:#fff}}
+.modulo-sub{{font-size:0.82rem;color:rgba(255,255,255,0.8);font-weight:600;margin-top:3px}}
+
+/* CONTENT GRID */
+.phase-grid{{
+  flex:1;
+  display:grid;
+  grid-template-columns:1fr 1fr;
+  gap:18px;
+  padding:24px 32px;
+  align-items:start;
+  background:#f0f4fb;
+}}
+.g-full{{grid-column:1 / -1}}
+.g-half{{}}
+
+/* NAV */
+.phase-nav{{
+  display:flex;justify-content:space-between;align-items:center;
+  padding:16px 32px 20px;background:#f0f4fb;border-top:1px solid #e0e7f0;
+  flex-shrink:0;
+}}
+.fase-nav-btn{{border:none;border-radius:25px;padding:10px 28px;font-size:0.9rem;font-family:'Fredoka One',cursive;cursor:pointer;transition:all 0.2s}}
+.fase-prev{{background:var(--gris2);color:var(--azul-oscuro)}}
+.fase-prev:hover{{background:#dde3f0}}
+.fase-next{{background:var(--amarillo);color:var(--azul-oscuro);box-shadow:0 4px 16px rgba(255,214,0,0.4)}}
+.fase-next:hover{{transform:translateY(-2px);box-shadow:0 6px 20px rgba(255,214,0,0.5)}}
+.fase-next:disabled{{background:#e0e0e0;color:#aaa;box-shadow:none;cursor:not-allowed;transform:none}}
+.fase-finish{{background:var(--verde);color:#fff;box-shadow:0 4px 16px rgba(67,160,71,0.4)}}
+.fase-finish:hover{{background:var(--verde-claro);transform:translateY(-2px)}}
+.lock-hint{{font-size:0.76rem;color:var(--naranja);font-weight:700}}
+
+/* CONTENT BLOCK STYLES */
+.g-h1{{font-family:'Fredoka One',cursive;font-size:1.6rem;color:var(--azul-oscuro);border-bottom:3px solid var(--amarillo);padding-bottom:6px}}
+.g-h2{{font-family:'Fredoka One',cursive;font-size:1.2rem;color:var(--azul);background:var(--gris2);padding:9px 16px;border-left:4px solid var(--azul);border-radius:0 10px 10px 0}}
+.g-h3{{font-family:'Fredoka One',cursive;font-size:1rem;color:var(--azul-oscuro)}}
+.g-text{{font-size:0.93rem;line-height:1.8;color:var(--texto)}}
+.g-ul{{padding-left:0;list-style:none;background:#fff;border-radius:12px;padding:12px 16px;box-shadow:0 1px 6px rgba(0,0,0,0.06)}}
+.g-ul li{{padding:5px 0 5px 22px;position:relative;font-size:0.9rem;line-height:1.6;border-bottom:1px solid #f5f5f5}}
+.g-ul li:last-child{{border-bottom:none}}
+.g-ul li::before{{content:'';position:absolute;left:4px;top:13px;width:9px;height:9px;border-radius:50%;background:var(--amarillo);border:2px solid var(--naranja)}}
+.g-image{{text-align:center}}
+.g-image img{{max-width:100%;border-radius:12px;box-shadow:var(--sombra)}}
+.g-image figcaption{{font-size:0.75rem;color:#888;margin-top:6px;font-style:italic}}
+.g-video-wrap{{position:relative;padding-bottom:56.25%;background:#000;border-radius:12px;overflow:hidden}}
+.g-video-wrap>*{{position:absolute;inset:0;width:100%;height:100%}}
+.g-video figcaption{{font-size:0.75rem;color:#888;margin-top:6px;text-align:center}}
+.g-annotation{{background:#FFF3E0;border-left:4px solid var(--naranja);padding:12px 16px;border-radius:0 10px 10px 0;font-size:0.88rem;display:flex;gap:10px}}
+.g-annotation::before{{content:'💬';flex-shrink:0}}
+.g-callout{{display:flex;gap:12px;align-items:flex-start;padding:14px 18px;border-radius:12px;border-left:4px solid;font-size:0.88rem}}
+.g-callout p{{margin:0;line-height:1.65}}
+.g-callout-icon{{font-size:1.1rem;flex-shrink:0}}
+.g-callout-info{{background:#E3F2FD;border-color:var(--azul);color:#0D47A1}}
+.g-callout-warning{{background:#FFF3E0;border-color:var(--naranja);color:#E65100}}
+.g-callout-success{{background:#E8F5E9;border-color:var(--verde);color:#1B5E20}}
+.g-callout-danger{{background:#FFEBEE;border-color:#C62828;color:#B71C1C}}
+.g-quote{{position:relative;padding:14px 20px 14px 30px;border-left:4px solid var(--amarillo);background:#FFFDE7;border-radius:0 10px 10px 0}}
+.g-qmark{{position:absolute;top:-6px;left:8px;font-size:52px;line-height:1;color:var(--amarillo);opacity:0.3;font-family:Georgia,serif}}
+.g-quote p{{font-style:italic;font-size:0.9rem;line-height:1.75}}
+.g-quote-attr{{margin-top:6px;font-size:0.78rem;color:#888}}
+.g-code{{border-radius:12px;overflow:hidden;background:#1e2733}}
+.g-code-hdr{{display:flex;align-items:center;gap:8px;padding:8px 14px;background:#161e2b}}
+.g-dots{{display:flex;gap:5px}}.g-dots span{{width:10px;height:10px;border-radius:50%;display:block}}
+.g-dots span:nth-child(1){{background:#ff5f57}}.g-dots span:nth-child(2){{background:#febc2e}}.g-dots span:nth-child(3){{background:#28c840}}
+.g-code-lang{{flex:1;text-align:center;font-size:0.68rem;color:#90a4ae;font-family:monospace;text-transform:uppercase}}
+.g-copy-btn{{background:none;border:none;cursor:pointer;font-size:0.85rem;opacity:0.5;transition:opacity 0.15s;padding:2px 4px}}
+.g-copy-btn:hover{{opacity:1}}
+.g-code pre{{margin:0;padding:16px;overflow-x:auto;font-size:0.82rem;line-height:1.65}}
+.g-code code{{font-family:'Cascadia Code','Fira Code',Consolas,monospace;color:#e2e8f0;white-space:pre}}
+.g-table-wrap{{overflow-x:auto;border-radius:12px;box-shadow:0 2px 10px rgba(0,0,0,0.08)}}
+.g-table-wrap table{{width:100%;border-collapse:collapse;background:#fff;font-size:0.85rem}}
+.g-table-wrap thead{{background:var(--azul);color:#fff}}
+.g-table-wrap th{{padding:10px 14px;text-align:left;font-size:0.75rem;font-weight:700;text-transform:uppercase}}
+.g-table-wrap td{{padding:9px 14px;border-bottom:1px solid #eee}}
+.g-table-wrap tbody tr:nth-child(even){{background:var(--gris2)}}
+.g-table-wrap tbody tr:hover td{{background:#E3F2FD}}
+.g-divider{{border:none;border-top:2px dashed #d0d7e3;margin:4px 0;grid-column:1/-1}}
+.g-btn-wrap{{margin:2px 0}}
+.g-btn{{display:inline-flex;align-items:center;gap:8px;background:var(--azul);color:#fff;padding:10px 22px;border-radius:25px;text-decoration:none;font-weight:800;font-size:0.88rem;font-family:'Nunito',sans-serif;transition:all 0.2s;box-shadow:0 3px 12px rgba(21,101,192,0.3)}}
+.g-btn:hover{{background:var(--azul-oscuro);transform:translateY(-2px)}}
+.g-btn-req{{background:var(--naranja);color:#fff;animation:reqPulse 2s ease-in-out infinite}}
+.g-btn-req:hover{{animation:none;transform:translateY(-2px)}}
+@keyframes reqPulse{{0%,100%{{box-shadow:0 3px 12px rgba(251,140,0,0.4)}}50%{{box-shadow:0 3px 24px rgba(251,140,0,0.8),0 0 0 6px rgba(251,140,0,0.15)}}}}
+.g-btn-req.done{{background:var(--verde);animation:none}}
+.g-req-badge{{font-size:0.68rem;background:rgba(0,0,0,0.2);padding:2px 8px;border-radius:10px}}
+
+/* TABLE COMPARADOR */
+.comparador{{border-radius:12px;overflow:hidden;box-shadow:0 2px 14px rgba(0,0,0,0.1)}}
+.comp-label{{background:var(--azul-oscuro);color:var(--amarillo);font-size:0.7rem;font-weight:800;padding:7px 14px;text-align:center;letter-spacing:0.5px}}
+.comp-hdr{{display:grid;grid-template-columns:1fr 1fr;background:var(--azul)}}
+.comp-hdr .comp-a,.comp-hdr .comp-b{{padding:9px 14px;font-size:0.78rem;font-weight:700;color:#fff;font-family:'Fredoka One',cursive}}
+.comp-row{{display:grid;grid-template-columns:1fr 1fr;border-bottom:1px solid #eee;cursor:pointer;transition:background 0.2s;background:#fff}}
+.comp-row:last-child{{border-bottom:none}}
+.comp-row:hover{{background:var(--gris)}}
+.comp-row.revealed{{background:#E8F5E9}}
+.comp-a{{padding:9px 14px;font-size:0.86rem;font-weight:700;color:var(--texto);display:flex;align-items:center;border-right:1px solid #eee}}
+.comp-b{{padding:9px 14px;font-size:0.86rem;color:#555;display:flex;align-items:center;position:relative;overflow:hidden}}
+.comp-veil{{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:var(--gris2);font-size:0.7rem;color:#999;font-weight:700;transition:opacity 0.3s}}
+.comp-val{{opacity:0;transition:opacity 0.3s}}
+.comp-row.revealed .comp-veil{{opacity:0}}
+.comp-row.revealed .comp-val{{opacity:1}}
+
+/* FINISH */
+#finish-overlay{{display:none;position:fixed;inset:0;z-index:9999;background:linear-gradient(135deg,#E3F2FD,#F3E5F5,#E8F5E9);align-items:center;justify-content:center}}
+#finish-overlay.show{{display:flex;animation:fadeSlide 0.4s ease}}
+.certificado{{background:linear-gradient(135deg,#FFF8E1,#FFFDE7);border:4px solid var(--amarillo);border-radius:24px;padding:36px;text-align:center;position:relative;overflow:hidden;max-width:460px;width:90%;box-shadow:0 20px 60px rgba(0,0,0,0.15)}}
+.certificado::before,.certificado::after{{content:'★';position:absolute;font-size:5rem;opacity:0.07;color:var(--amarillo)}}
+.certificado::before{{top:10px;left:10px}}
+.certificado::after{{bottom:10px;right:10px}}
+.cert-icon{{font-size:3.5rem;margin-bottom:12px}}
+.cert-titulo{{font-family:'Fredoka One',cursive;font-size:1.7rem;color:var(--azul-oscuro);margin-bottom:6px}}
+.cert-sub{{font-size:0.85rem;color:#888;margin-bottom:10px}}
+.cert-nombre{{font-family:'Fredoka One',cursive;font-size:1.2rem;color:var(--naranja);margin-bottom:10px}}
+.cert-texto{{font-size:0.84rem;color:#666;line-height:1.6;margin-bottom:16px}}
+.cert-sello{{width:64px;height:64px;border-radius:50%;background:var(--azul);margin:0 auto 14px;display:flex;align-items:center;justify-content:center;color:#fff;font-family:'Fredoka One',cursive;font-size:0.6rem;text-align:center;border:3px solid var(--amarillo)}}
+.cert-restart{{background:var(--verde);color:#fff;border:none;border-radius:25px;padding:10px 28px;font-size:0.9rem;font-family:'Fredoka One',cursive;cursor:pointer;transition:all 0.2s}}
+.cert-restart:hover{{background:var(--verde-claro);transform:translateY(-2px)}}
+
+@media(max-width:768px){{
+  :root{{--sb-w:0px}}
+  .guide-sidebar{{display:none}}
+  .phase-grid{{grid-template-columns:1fr;padding:16px}}
+  .modulo-header{{padding:16px}}
+  .phase-nav{{padding:14px 16px}}
+}}
+</style>
+</head>
+<body>
+
+<!-- Portada -->
+<div class="portada" id="portada">
+  <div class="portada-bg"></div>
+  <div class="estrellas" id="estrellas"></div>
+  <div class="portada-content">
+    <div class="badge-guia">🎓 GUÍA INTERACTIVA</div>
+    <h1 class="titulo-portada">{title_esc}</h1>
+    <p class="subtitulo-portada">Navega por cada módulo a tu ritmo</p>
+    <button class="btn-empezar" onclick="startGuide(0)">▶ Empezar</button>
+    <div class="mapa-section">
+      <div class="mapa-titulo">🗺️ Mapa de módulos</div>
+      <div class="mapa-grid">{mapa}</div>
+    </div>
+  </div>
+</div>
+
+<!-- Guide layout (sidebar + main) -->
+<div class="guide-layout" id="guide-layout">
+
+  <!-- Sidebar -->
+  <aside class="guide-sidebar">
+    <div class="sb-header">
+      <span class="sb-logo">🎓 {title_esc[:24]}</span>
+      <span class="sb-subtitle">{total} módulos</span>
+    </div>
+    <div class="sb-modules">
+      {sidebar_items}
+    </div>
+    <div class="sb-footer">
+      <div class="sb-xp-label">
+        <span>Progreso</span>
+        <span id="xp-pct">0%</span>
+      </div>
+      <div class="sb-xp-wrap"><div class="sb-xp-bar" id="xp-bar"></div></div>
+    </div>
+  </aside>
+
+  <!-- Main content -->
+  <div class="guide-main" id="guide-main">
+    {phases_html}
+  </div>
+</div>
+
+<!-- Finish overlay -->
+<div id="finish-overlay">
+  <div class="certificado">
+    <div class="cert-icon">🏆</div>
+    <h2 class="cert-titulo">¡Felicitaciones!</h2>
+    <div class="cert-sub">Has completado exitosamente</div>
+    <div class="cert-nombre">{title_esc}</div>
+    <p class="cert-texto">Has navegado todos los módulos.<br>¡Excelente trabajo!</p>
+    <div class="cert-sello">CERT<br>✓</div>
+    <button class="cert-restart" onclick="restart()">↩ Volver al inicio</button>
+  </div>
+</div>
+
+<script>
+const TOTAL = {total};
+let current = 0;
+const done = new Set();
+const phaseDone = new Set();
+
+function startGuide(idx) {{
+  document.getElementById('portada').style.display = 'none';
+  document.getElementById('guide-layout').classList.add('visible');
+  goTo(idx);
+}}
+
+function goTo(idx) {{
+  if (idx < 0 || idx >= TOTAL) return;
+  const nextBtn = document.getElementById('next-' + current);
+  if (nextBtn && idx > current) {{
+    const requires = JSON.parse(nextBtn.dataset.requires || '[]');
+    const missing  = requires.filter(id => !done.has(id));
+    if (missing.length > 0) {{
+      missing.forEach(id => {{
+        const el = document.getElementById('reqbtn-' + id);
+        if (el) {{ el.style.transform = 'scale(1.1)'; setTimeout(() => {{ el.style.transform = ''; }}, 220); }}
+      }});
+      return;
+    }}
+  }}
+  phaseDone.add(current);
+  const prev = document.getElementById('phase-' + current);
+  if (prev) prev.style.display = 'none';
+  current = idx;
+  const phase = document.getElementById('phase-' + current);
+  if (phase) {{
+    phase.style.display = '';
+    phase.style.animation = 'none';
+    phase.offsetHeight;
+    phase.style.animation = '';
+  }}
+  updateProgress();
+  const main = document.getElementById('guide-main');
+  if (main) main.scrollTo({{top:0, behavior:'smooth'}});
+  syncNextBtn();
+}}
+
+function updateProgress() {{
+  document.querySelectorAll('.sb-item').forEach((btn, i) => {{
+    btn.classList.toggle('active', i === current);
+    btn.classList.toggle('done', phaseDone.has(i) && i !== current);
+  }});
+  const pct = phaseDone.size === 0 ? 0 : Math.round((phaseDone.size / TOTAL) * 100);
+  const bar = document.getElementById('xp-bar');
+  const lbl = document.getElementById('xp-pct');
+  if (bar) bar.style.width = pct + '%';
+  if (lbl) lbl.textContent = pct + '%';
+}}
+
+function syncNextBtn() {{
+  const nextBtn = document.getElementById('next-' + current);
+  if (!nextBtn) return;
+  const requires = JSON.parse(nextBtn.dataset.requires || '[]');
+  const missing  = requires.filter(id => !done.has(id));
+  nextBtn.disabled = missing.length > 0;
+  const old = nextBtn.parentElement.querySelector('.lock-hint');
+  if (old) old.remove();
+  if (missing.length > 0) {{
+    const hint = document.createElement('span');
+    hint.className = 'lock-hint';
+    hint.textContent = '🔒 Completa la acción requerida para continuar';
+    nextBtn.parentElement.appendChild(hint);
+  }}
+}}
+
+function markDone(el) {{
+  const id = el.dataset.reqid;
+  if (!id) return;
+  done.add(id);
+  el.classList.add('done');
+  const badge = el.querySelector('.g-req-badge');
+  if (badge) badge.textContent = 'Completado';
+  el.style.animation = 'none';
+  syncNextBtn();
+}}
+
+function showFinish() {{
+  phaseDone.add(current);
+  updateProgress();
+  document.getElementById('finish-overlay').classList.add('show');
+}}
+
+function restart() {{
+  document.getElementById('finish-overlay').classList.remove('show');
+  document.getElementById('guide-layout').classList.remove('visible');
+  document.getElementById('portada').style.display = 'flex';
+  done.clear(); phaseDone.clear();
+  const ph = document.getElementById('phase-' + current);
+  if (ph) ph.style.display = 'none';
+  current = 0;
+  const ph0 = document.getElementById('phase-0');
+  if (ph0) ph0.style.display = '';
+  document.querySelectorAll('.g-btn-req').forEach(b => {{
+    b.classList.remove('done'); b.style.animation = '';
+    const badge = b.querySelector('.g-req-badge');
+    if (badge) badge.textContent = 'Requerido';
+  }});
+  updateProgress(); syncNextBtn();
+}}
+
+function copyCode(btn) {{
+  const code = btn.closest('.g-code').querySelector('code');
+  navigator.clipboard.writeText(code.textContent).then(() => {{
+    btn.textContent = '✅';
+    setTimeout(() => {{ btn.textContent = '📋'; }}, 2000);
+  }});
+}}
+
+document.addEventListener('keydown', e => {{
+  if (e.key === 'ArrowRight' || e.key === 'ArrowDown') goTo(current + 1);
+  if (e.key === 'ArrowLeft'  || e.key === 'ArrowUp')   goTo(current - 1);
+}});
+
+// Starfield
+(function() {{
+  const c = document.getElementById('estrellas');
+  if (!c) return;
+  for (let i = 0; i < 55; i++) {{
+    const s = document.createElement('div');
+    s.className = 'estrella';
+    s.style.left = Math.random() * 100 + '%';
+    s.style.top  = Math.random() * 100 + '%';
+    s.style.animationDelay = (Math.random() * 2) + 's';
+    const sz = 3 + Math.random() * 5;
+    s.style.width = sz + 'px'; s.style.height = sz + 'px';
+    c.appendChild(s);
+  }}
+}})();
+
+updateProgress();
+syncNextBtn();
+</script>
+</body>
+</html>"""
 
 
 # ── HTML Generator ─────────────────────────────────────────────────────────────
@@ -291,6 +1059,70 @@ def _build_html(blocks: list, image_map: dict, video_map: dict, title: str) -> s
                 f'<a class="doc-btn" href="{href}"{dl_attr}>{icon} {label}'
                 f'{"<span class=btn-attach>(" + attach + ")</span>" if attach else ""}'
                 f'</a></div>'
+            )
+
+        elif btype == "flipcards":
+            cards = b.get("cards", [])
+            title = escape(b.get("title", "Tarjetas"))
+            cid   = bid.replace("-","")[:8]
+            card_html = "".join(
+                f'<div class="fc-card" tabindex="0" aria-label="Voltear tarjeta">'
+                f'<div class="fc-inner">'
+                f'<div class="fc-front">{escape(c.get("front",""))}<span class="fc-hint">toca para voltear</span></div>'
+                f'<div class="fc-back">{escape(c.get("back",""))}</div>'
+                f'</div></div>'
+                for c in cards
+            )
+            dots_html = "".join('<span class="sc-dot"></span>' for _ in range(0))
+            parts.append(
+                f'<div class="fc-wrap reveal" data-id="{bid}">'
+                f'<div class="fc-label">Tarjetas interactivas · auto-generado</div>'
+                f'<div class="fc-title">{title}</div>'
+                f'<div class="fc-grid">{card_html}</div>'
+                f'<div class="fc-counter">0 / {len(cards)} tarjetas vistas</div>'
+                f'</div>'
+            )
+
+        elif btype == "stepcards":
+            cards = b.get("cards", [])
+            cid   = bid.replace("-","")[:8]
+            cards_html = "".join(
+                f'<div class="sc-card" id="sc-{cid}-{i}">'
+                f'<div class="sc-num">Paso {i+1} de {len(cards)}</div>'
+                f'<div class="sc-text">{escape(c.get("content",""))}</div>'
+                f'</div>'
+                for i, c in enumerate(cards)
+            )
+            dots_html = "".join('<span class="sc-dot"></span>' for _ in cards)
+            parts.append(
+                f'<div class="sc-wrap reveal" data-id="{bid}">'
+                f'<div class="sc-label">Pasos interactivos · auto-generado</div>'
+                f'<div class="sc-track">{cards_html}</div>'
+                f'<div class="sc-nav">'
+                f'<button class="sc-btn sc-btn-prev">← Anterior</button>'
+                f'<div class="sc-dots">{dots_html}</div>'
+                f'<button class="sc-btn sc-btn-next">Siguiente →</button>'
+                f'</div></div>'
+            )
+
+        elif btype == "revealcards":
+            cards = b.get("cards", [])
+            items_html = "".join(
+                f'<div class="rc-item">'
+                f'<div class="rc-header">'
+                f'<span class="rc-icon">{i+1}</span>'
+                f'<span>{escape(c.get("content","")[:70])}{"…" if len(c.get("content",""))>70 else ""}</span>'
+                f'<span class="rc-chevron">▼</span>'
+                f'</div>'
+                f'<div class="rc-body">{escape(c.get("content",""))}</div>'
+                f'</div>'
+                for i, c in enumerate(cards)
+            )
+            parts.append(
+                f'<div class="rc-wrap reveal" data-id="{bid}">'
+                f'<div class="rc-label">Lista interactiva · auto-generado</div>'
+                f'<div class="rc-grid">{items_html}</div>'
+                f'</div>'
             )
 
         elif btype == "callout":
@@ -730,6 +1562,137 @@ def _build_html(blocks: list, image_map: dict, video_map: dict, title: str) -> s
     transition:background var(--transition);
   }}
   #lightbox-close:hover{{background:rgba(255,255,255,.3)}}
+
+  /* ══════════════════════════════════════════════
+     INTERACTIVE AUTO-GENERATED BLOCKS
+     ══════════════════════════════════════════════ */
+
+  /* ── Flip Cards ── */
+  .fc-wrap{{margin:24px 0}}
+  .fc-label{{
+    font-size:11px;font-weight:700;text-transform:uppercase;
+    letter-spacing:.8px;color:var(--muted);
+    display:flex;align-items:center;gap:6px;margin-bottom:12px;
+  }}
+  .fc-label::before{{content:'✨';font-style:normal}}
+  .fc-title{{font-size:15px;font-weight:700;color:var(--primary);margin-bottom:14px}}
+  .fc-grid{{
+    display:grid;
+    grid-template-columns:repeat(auto-fill,minmax(180px,1fr));
+    gap:14px;
+  }}
+  .fc-card{{height:140px;cursor:pointer;perspective:700px;}}
+  .fc-inner{{
+    position:relative;width:100%;height:100%;
+    transition:transform .55s cubic-bezier(.4,0,.2,1);
+    transform-style:preserve-3d;
+  }}
+  .fc-card.flipped .fc-inner{{transform:rotateY(180deg)}}
+  .fc-front,.fc-back{{
+    position:absolute;inset:0;border-radius:var(--radius-lg);
+    display:flex;align-items:center;justify-content:center;
+    padding:14px;text-align:center;
+    backface-visibility:hidden;
+  }}
+  .fc-front{{
+    background:linear-gradient(135deg,var(--primary) 0%,var(--primary-dark) 100%);
+    color:#fff;font-size:13px;font-weight:600;line-height:1.4;
+    box-shadow:0 4px 16px rgba(26,74,138,.25);
+  }}
+  .fc-front .fc-hint{{
+    position:absolute;bottom:8px;right:10px;
+    font-size:10px;opacity:.55;
+  }}
+  .fc-back{{
+    background:var(--white);color:var(--text);
+    border:2px solid var(--primary);font-size:12.5px;line-height:1.5;
+    transform:rotateY(180deg);
+    box-shadow:0 4px 16px rgba(0,0,0,.08);
+  }}
+  .fc-counter{{
+    font-size:12px;color:var(--muted);margin-top:10px;text-align:right;
+  }}
+
+  /* ── Step Cards ── */
+  .sc-wrap{{margin:24px 0}}
+  .sc-label{{
+    font-size:11px;font-weight:700;text-transform:uppercase;
+    letter-spacing:.8px;color:var(--muted);
+    display:flex;align-items:center;gap:6px;margin-bottom:12px;
+  }}
+  .sc-label::before{{content:'▶';font-style:normal;color:var(--primary)}}
+  .sc-track{{position:relative}}
+  .sc-card{{
+    display:none;
+    background:var(--white);border-radius:var(--radius-lg);
+    border-left:5px solid var(--accent);
+    padding:20px 24px;
+    box-shadow:var(--shadow);
+    animation:fcFadeIn .35s ease;
+  }}
+  .sc-card.active{{display:block}}
+  @keyframes fcFadeIn{{from{{opacity:0;transform:translateY(8px)}}to{{opacity:1;transform:none}}}}
+  .sc-num{{
+    font-size:11px;font-weight:700;color:var(--accent);
+    text-transform:uppercase;letter-spacing:.5px;margin-bottom:6px;
+  }}
+  .sc-text{{font-size:14px;line-height:1.7;color:var(--text)}}
+  .sc-nav{{
+    display:flex;align-items:center;justify-content:space-between;
+    margin-top:12px;
+  }}
+  .sc-btn{{
+    padding:7px 18px;border:none;border-radius:var(--radius);
+    font-size:13px;font-weight:600;cursor:pointer;
+    transition:background var(--transition),transform var(--transition);
+  }}
+  .sc-btn-prev{{background:var(--primary-light);color:var(--primary)}}
+  .sc-btn-prev:hover{{background:var(--border)}}
+  .sc-btn-next{{background:var(--primary);color:#fff}}
+  .sc-btn-next:hover{{background:var(--primary-dark);transform:translateY(-1px)}}
+  .sc-btn:disabled{{opacity:.35;cursor:not-allowed;transform:none}}
+  .sc-dots{{display:flex;gap:6px}}
+  .sc-dot{{
+    width:8px;height:8px;border-radius:50%;
+    background:var(--border);transition:background .2s;
+  }}
+  .sc-dot.on{{background:var(--primary)}}
+
+  /* ── Reveal Cards ── */
+  .rc-wrap{{margin:24px 0}}
+  .rc-label{{
+    font-size:11px;font-weight:700;text-transform:uppercase;
+    letter-spacing:.8px;color:var(--muted);
+    display:flex;align-items:center;gap:6px;margin-bottom:12px;
+  }}
+  .rc-label::before{{content:'👆';font-style:normal}}
+  .rc-grid{{display:flex;flex-direction:column;gap:8px}}
+  .rc-item{{
+    background:var(--white);border-radius:var(--radius);
+    border:1px solid var(--border);overflow:hidden;
+    transition:box-shadow var(--transition);
+  }}
+  .rc-item:hover{{box-shadow:var(--shadow)}}
+  .rc-item.open{{border-color:var(--primary)}}
+  .rc-header{{
+    display:flex;align-items:center;gap:10px;
+    padding:12px 16px;cursor:pointer;
+    font-size:14px;font-weight:600;color:var(--text);
+    user-select:none;
+  }}
+  .rc-icon{{
+    width:28px;height:28px;border-radius:50%;
+    background:var(--primary-light);color:var(--primary);
+    display:flex;align-items:center;justify-content:center;
+    font-size:12px;font-weight:800;flex-shrink:0;
+  }}
+  .rc-chevron{{margin-left:auto;color:var(--muted);transition:transform .25s;font-size:12px}}
+  .rc-item.open .rc-chevron{{transform:rotate(180deg)}}
+  .rc-body{{
+    display:none;padding:0 16px 14px 54px;
+    font-size:14px;line-height:1.7;color:var(--text);
+  }}
+  .rc-item.open .rc-body{{display:block;animation:fcFadeIn .25s ease}}
 
   /* ── Video ── */
   .doc-video{{margin:24px 0}}
@@ -1195,6 +2158,45 @@ document.querySelectorAll('th.sortable').forEach(th => {{
       return asc ? av.localeCompare(bv,'es') : bv.localeCompare(av,'es');
     }});
     rows.forEach(r => tbody.appendChild(r));
+  }});
+}});
+
+// ── Flip Cards ───────────────────────────────────────────────────────────────
+document.querySelectorAll('.fc-card').forEach(card => {{
+  card.addEventListener('click', () => {{
+    card.classList.toggle('flipped');
+    const wrap = card.closest('.fc-wrap');
+    const all  = wrap.querySelectorAll('.fc-card');
+    const seen = wrap.querySelectorAll('.fc-card.flipped').length;
+    const counter = wrap.querySelector('.fc-counter');
+    if (counter) counter.textContent = `${{seen}} / ${{all.length}} tarjetas vistas`;
+  }});
+}});
+
+// ── Step Cards ────────────────────────────────────────────────────────────────
+document.querySelectorAll('.sc-wrap').forEach(wrap => {{
+  let cur = 0;
+  const cards = wrap.querySelectorAll('.sc-card');
+  const dots  = wrap.querySelectorAll('.sc-dot');
+  const prev  = wrap.querySelector('.sc-btn-prev');
+  const next  = wrap.querySelector('.sc-btn-next');
+
+  function showStep(n) {{
+    cards.forEach((c,i) => c.classList.toggle('active', i === n));
+    dots.forEach((d,i)  => d.classList.toggle('on', i === n));
+    if (prev) prev.disabled = n === 0;
+    if (next) next.disabled = n === cards.length - 1;
+    cur = n;
+  }}
+  if (prev) prev.addEventListener('click', () => showStep(Math.max(0, cur - 1)));
+  if (next) next.addEventListener('click', () => showStep(Math.min(cards.length - 1, cur + 1)));
+  showStep(0);
+}});
+
+// ── Reveal Cards ─────────────────────────────────────────────────────────────
+document.querySelectorAll('.rc-header').forEach(hdr => {{
+  hdr.addEventListener('click', () => {{
+    hdr.closest('.rc-item').classList.toggle('open');
   }});
 }});
 
